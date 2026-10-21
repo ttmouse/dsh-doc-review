@@ -22,6 +22,8 @@
   var THEME = qs.get('theme') === 'dark' ? 'dark' : 'light'
   var FIXTURE = qs.get('fixture') || 'default'
   var BOX_W = Number(qs.get('w')) || 0
+  // chat=1：在宿主槽位之外放一条历史消息，用来核对「聊天区划词浮条」的落点。
+  var CHAT = qs.get('chat') === '1'
   if (THEME === 'dark') document.documentElement.setAttribute('data-harness-dark', '')
 
   /* ---------- fixture ---------- */
@@ -247,6 +249,27 @@
   document.addEventListener('DOMContentLoaded', function () {
     if (THEME === 'dark') document.body.setAttribute('data-ds-dark-theme', '')
     var view = document.getElementById('view')
+    if (CHAT) {
+      var st = document.createElement('style')
+      st.textContent =
+        '#chat{position:fixed;top:0;left:0;right:0;height:200px;box-sizing:border-box;padding:70px 0 0 300px;' +
+        'background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);' +
+        'font:15px/24px -apple-system,"PingFang SC",sans-serif}' +
+        // 一行文本整行落在 900 宽的视口之内（文字 x ≈ 300..600）：浮条宽约 400，
+        // 松手点必须离两端都够远，才谈得上「贴着松手点」而不是被视口夹住。
+        '#chat p{width:340px;margin:0;white-space:nowrap;overflow:hidden}'
+      document.head.appendChild(st)
+      var chat = document.createElement('div')
+      chat.id = 'chat'
+      var msg = document.createElement('div')
+      msg.setAttribute('data-message-client-id', 'm-chat')
+      var line = document.createElement('p')
+      line.textContent = '这是一条历史消息，用来核对划词浮条的落点。'
+      msg.appendChild(line); chat.appendChild(msg)
+      document.body.insertBefore(chat, document.body.firstChild)
+      view.style.height = 'calc(100vh - 200px)'
+      view.style.marginTop = '200px'
+    }
     if (BOX_W) view.style.width = BOX_W + 'px'
     var h = React.createElement
     function Slot(props) {

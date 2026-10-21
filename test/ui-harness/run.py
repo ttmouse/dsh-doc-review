@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 OUT = '/tmp/dr-harness'
 ORIGIN = 'http://harness.local'
-SCENARIOS = ['default', 'float-scroll', 'undo-delete', 'mac-placeholder', 'narrow', 'contrast']
+SCENARIOS = ['default', 'float-scroll', 'undo-delete', 'mac-placeholder', 'narrow', 'contrast', 'chat-pill', 'pill-order']
 THEMES = ['light', 'dark']
 WIDTHS = [900, 1400]
 HEIGHT = 820
@@ -80,13 +80,18 @@ class Run:
         return p
 
 
-def open_page(browser, run, files, ua=None, platform=None, box_w=0, fixture='default'):
+def open_page(browser, run, files, ua=None, platform=None, box_w=0, fixture='default', chat=False, seed=None):
     ctx = browser.new_context(
         viewport={'width': run.width, 'height': HEIGHT}, device_scale_factor=1,
         user_agent=ua or UA_WIN, locale='zh-CN', timezone_id='Asia/Shanghai',
         color_scheme='dark' if run.theme == 'dark' else 'light',
     )
-    ctx.grant_permissions(['clipboard-read', 'clipboard-write'], origin=ORIGIN)
+    # The Chrome fallback (see launch_browser) refuses permission grants in this context;
+    # only the clipboard scenarios want it, so a failure here must not abort the run.
+    try:
+        ctx.grant_permissions(['clipboard-read', 'clipboard-write'], origin=ORIGIN)
+    except Exception:
+        pass
     # client.js reads userAgentData.platform first; the host Chromium is macOS, so pin it
     plat = platform or ('MacIntel' if ua == UA_MAC else 'Win32')
     uad = 'macOS' if plat == 'MacIntel' else 'Windows'
@@ -95,6 +100,11 @@ def open_page(browser, run, files, ua=None, platform=None, box_w=0, fixture='def
         "try{Object.defineProperty(Navigator.prototype,'userAgentData',{get:()=>({platform:%s,mobile:false,brands:[]})})}catch(e){}"
         % (json.dumps(plat), json.dumps(uad)))
 
+    # seed: localStorage 预置（提示词 / 菜单顺序），必须在 client.js 挂载前就写好。
+    if seed:
+        ctx.add_init_script(
+            "(() => { const s = %s; for (const k in s) localStorage.setItem(k, s[k]) })()"
+            % json.dumps(seed, ensure_ascii=False))
     def handle(route):
         url = route.request.url
         path = url[len(ORIGIN):].split('?', 1)[0]
@@ -111,7 +121,7 @@ def open_page(browser, run, files, ua=None, platform=None, box_w=0, fixture='def
     page.set_default_timeout(4000)   # a missing element should fail fast, not hang 30s
     page.on('console', lambda m: m.type == 'error' and run.errors.append('console.error: ' + m.text))
     page.on('pageerror', lambda e: run.errors.append('pageerror: ' + str(e)))
-    q = 'theme=%s&fixture=%s%s' % (run.theme, fixture, ('&w=%d' % box_w) if box_w else '')
+    q = 'theme=%s&fixture=%s%s%s' % (run.theme, fixture, ('&w=%d' % box_w) if box_w else '', '&chat=1' if chat else '')
     page.goto(ORIGIN + '/harness.html?' + q)
     page.wait_for_function('window.__harness && window.__harness.ready')
     page.wait_for_selector('.dr-root', timeout=5000)
@@ -301,6 +311,134 @@ def sc_narrow(browser, run, files):
     ctx.close()
 
 
+# 聊天消息段落的选取范围：把「鼠标按下」和「松开」各自落在字符上。
+CHAT_PICK_JS = """() => {
+  const p = document.querySelector('#chat [data-message-client-id] p')
+  const n = p.firstChild
+  // 取首尾字符实际所在的点：右往左 = 从最后一个字拖到第二个字。写死下标的话，
+  // 一旦夹具文本改短，取样点就会落到文本之外（选区右端跑到视口外面去）。
+  const at = (i) => {
+    const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1)
+    const b = r.getBoundingClientRect()
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 }
+  }
+  return { from: at(n.data.length - 1), to: at(1) }
+}"""
+
+# Default prompts (3 × 2 字) with a width-matching pill: measured in headless Chromium.
+PILL_W_DEFAULT = 400.5
+
+PILL_BOX_JS = "() => { const p = document.querySelector('.dr-pill'); if (!p) return null; const r = p.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height, vw: innerWidth, vh: innerHeight } }"
+
+
+def drag_select(page, pts):
+    """Real mouse drag: mousedown at `from`, move a few steps, mouseup at `to`."""
+    page.mouse.move(pts['from']['x'], pts['from']['y'])
+    page.mouse.down()
+    page.mouse.move((pts['from']['x'] + pts['to']['x']) / 2, pts['to']['y'], steps=6)
+    page.mouse.move(pts['to']['x'], pts['to']['y'], steps=6)
+    page.mouse.up()
+    page.wait_for_timeout(250)
+
+
+def check_follows_cursor(run, page, pts, label):
+    box = page.evaluate(PILL_BOX_JS)
+    if not run.check(box is not None, label + ': 划词浮条出现'):
+        return
+    run.check(abs(box['top'] + box['h'] / 2 - (pts['to']['y'] - 8)) <= 40
+              or abs(box['top'] - (pts['to']['y'] + 8)) <= 40,
+              label + ': 浮条贴着鼠标松手点所在的水平位置', 'pill top=%.1f centre=%.1f cursor y=%.1f' % (box['top'], box['top'] + box['h'] / 2, pts['to']['y']))
+    run.check(box['left'] - 8 <= pts['to']['x'] <= box['right'] + 8,
+              label + ': 浮条横向覆盖鼠标松手点（没有甩到选区另一头）',
+              'pill x %.1f..%.1f cursor x=%.1f' % (box['left'], box['right'], pts['to']['x']))
+    run.check(box['left'] >= 0 and box['right'] <= box['vw'] and box['top'] >= 0 and box['bottom'] <= box['vh'],
+              label + ': 浮条不越出视口', 'box=%.0f..%.0f x %.0f..%.0f' % (box['left'], box['right'], box['top'], box['bottom']))
+    run.check(abs(box['w'] - PILL_W_DEFAULT) <= 2, label + ': 浮条实际宽度与 pillWidth 估算一致（夹紧算得准）', 'w=%.1f want=%.1f' % (box['w'], PILL_W_DEFAULT))
+
+
+PILL_KIDS_JS = """() => [...document.querySelectorAll('.dr-pill > *')]
+  .map(e => e.className.indexOf('dr-pill-sep') >= 0 ? '|' : e.textContent.trim())"""
+
+PM_ROWS_JS = """() => [...document.querySelectorAll('.dr-pm-row')].map(r => {
+  const act = r.querySelector('.dr-pm-act-name')
+  if (act) return 'act:' + act.textContent.trim()
+  const inp = r.querySelector('.dr-pm-label')
+  return 'prompt:' + (inp ? inp.value : '')
+})"""
+
+
+def sc_pill_order(browser, run, files):
+    """划词菜单的顺序要能在「编辑提示词」里排：菜单按存的顺序铺，管理界面把内置动作和提示词排在一张表里。"""
+    seed = {
+        'dsh-doc-review.prompts': json.dumps([
+            {'id': 'p_a', 'label': '解读', 'template': '{{text}}'},
+            {'id': 'p_b', 'label': '深挖', 'template': '{{text}}'},
+            {'id': 'p_c', 'label': '挑刺', 'template': '{{text}}'},
+        ], ensure_ascii=False),
+        'dsh-doc-review.pill-order': json.dumps(['copy', 'p_a', 'add', 'edit', 'p_b', 'p_c']),
+    }
+    ctx, page = open_page(browser, run, files, chat=True, seed=seed)
+    pts = page.evaluate(CHAT_PICK_JS)
+    drag_select(page, pts)
+    got = page.evaluate(PILL_KIDS_JS)
+    # 相邻两项里有内置动作才插分隔线；这里 copy|解读|add|edit|深挖 各插一条，共 4 条。
+    want = ['复制', '|', '解读', '|', '添加到对话', '|', '编辑', '|', '深挖', '挑刺', '']
+    run.check(got == want, '菜单按存下来的顺序铺（含分隔线）', 'got=%s' % json.dumps(got, ensure_ascii=False))
+    run.shot(page, 'custom-order')
+
+    # 打开「编辑提示词」：内置动作与提示词排在同一张表里，顺序与菜单一致
+    page.locator('.dr-pill-manage').click()
+    page.wait_for_selector('.dr-pm-row', timeout=2000)
+    rows = page.evaluate(PM_ROWS_JS)
+    run.check(rows == ['act:复制', 'prompt:解读', 'act:添加到对话', 'act:编辑', 'prompt:深挖', 'prompt:挑刺'],
+              '管理界面把动作与提示词排成一张有序表', json.dumps(rows, ensure_ascii=False))
+    # 内置动作不可删除：那一行只有上移/下移两个按钮
+    acts = page.evaluate("""() => [...document.querySelectorAll('.dr-pm-row-act')]
+      .map(r => [...r.querySelectorAll('.dr-pm-icon')].map(b => b.getAttribute('aria-label')))""")
+    run.check(acts and all(a == ['上移', '下移'] for a in acts), '内置动作行只能排序、不给删除',
+              json.dumps(acts, ensure_ascii=False))
+    run.shot(page, 'manager')
+
+    # 上移第一行下面的那行 → 保存 → 顺序要落盘并立刻生效
+    page.locator('.dr-pm-row').first.locator('.dr-pm-icon[aria-label="下移"]').click()
+    page.wait_for_timeout(120)
+    rows = page.evaluate(PM_ROWS_JS)
+    run.check(rows[:2] == ['prompt:解读', 'act:复制'], '上/下移立刻换位', json.dumps(rows[:2], ensure_ascii=False))
+    page.locator('.dr-pm-btn-primary').click()
+    page.wait_for_timeout(200)
+    saved = json.loads(page.evaluate("() => localStorage.getItem('dsh-doc-review.pill-order')"))
+    run.check(saved[:3] == ['p_a', 'copy', 'add'], '保存后顺序写进本机', json.dumps(saved, ensure_ascii=False))
+
+    # 再划一次：菜单跟着新顺序走。
+    # 先点空白处收掉上一次的选区——在已有选区里按下拖动会被浏览器当成「搬走选中文字」，
+    # 不会重新框选，这不是产品行为、是测试要先清场。
+    page.mouse.click(10, 10)
+    page.wait_for_timeout(120)
+    drag_select(page, pts)
+    got2 = page.evaluate(PILL_KIDS_JS)
+    run.check(got2[:3] == ['解读', '|', '复制'], '重新划词后菜单用新顺序', json.dumps(got2[:4], ensure_ascii=False))
+    run.shot(page, 'reordered')
+    ctx.close()
+
+
+def sc_chat_pill(browser, run, files):
+    """聊天区划词浮条必须钉在鼠标松手点旁；右往左框选（松手在选区左端）尤其不能甩到右端。"""
+    ctx, page = open_page(browser, run, files, chat=True)
+    pts = page.evaluate(CHAT_PICK_JS)
+    # 1) 右 → 左：与截图反馈的场景一致
+    drag_select(page, pts)
+    check_follows_cursor(run, page, pts, '右往左框选')
+    run.shot(page, 'right-to-left')
+    # 2) 左 → 右：同样要贴着松手点
+    page.mouse.click(10, 10)                 # 清掉选区
+    page.wait_for_timeout(120)
+    swapped = {'from': pts['to'], 'to': pts['from']}
+    drag_select(page, swapped)
+    check_follows_cursor(run, page, swapped, '左往右框选')
+    run.shot(page, 'left-to-right')
+    ctx.close()
+
+
 CONTRAST_TARGETS = [
     # (selector, pseudo, min ratio, label)
     ('.dr-prop-new', None, 4.5, 'proposal new text'),
@@ -358,7 +496,8 @@ def sc_contrast(browser, run, files):
 
 
 FUNCS = {'default': sc_default, 'float-scroll': sc_float_scroll, 'undo-delete': sc_undo_delete,
-         'mac-placeholder': sc_mac_placeholder, 'narrow': sc_narrow, 'contrast': sc_contrast}
+         'mac-placeholder': sc_mac_placeholder, 'narrow': sc_narrow, 'contrast': sc_contrast,
+         'chat-pill': sc_chat_pill, 'pill-order': sc_pill_order}
 
 
 # ---------------------------------------------------------------- main
@@ -396,6 +535,19 @@ def print_contrast(runs):
         print('  %-5s %-34s %6.2f %5.1f  %-8s %-8s %s' % (theme, label[:34], ratio, need, fg, bg, '' if ok else '<-- FAIL'))
 
 
+def launch_browser(pw, headless=True):
+    """Bundled Chromium first, else the installed Google Chrome.
+
+    The bundled build is version-locked to the installed playwright, and this machine's
+    ms-playwright cache gets pruned between playwright upgrades; Chrome is always around,
+    so a missing download must not block a run."""
+    try:
+        return pw.chromium.launch(headless=headless)
+    except Exception as e:
+        sys.stderr.write('bundled chromium unavailable (%s); falling back to Chrome\n' % str(e).splitlines()[0][:120])
+        return pw.chromium.launch(headless=headless, channel='chrome')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--theme', choices=THEMES, default='light')
@@ -412,7 +564,7 @@ def main():
     runs, failed = [], []
     t0 = time.time()
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=not a.headed)
+        browser = launch_browser(pw, headless=not a.headed)
         for s, t, w in combos:
             run, ok = execute(browser, files, s, t, w)
             runs.append(run)

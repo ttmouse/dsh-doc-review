@@ -110,11 +110,33 @@ ok('garbage passes through', H.whenText('昨天傍晚') === '昨天傍晚')
 ok('empty → empty', H.whenText('') === '')
 
 console.log('[7] styling discipline')
-const cssStart = src.indexOf('function ensureStyle(')
-const cssEnd = src.indexOf('function inDocView(')
-const css = src.slice(cssStart, cssEnd)
+// 只扫真正的样式表字符串。以前拿「ensureStyle → inDocView」当边界，中间夹进来的注释和 JS 逻辑
+// 会被当成样式误判——例如注释里指向 docs/design-tokens.md 章节的「#209」。
+const cssStart = src.indexOf('var DR_STYLESHEET')
+const cssEnd = src.indexOf('el.textContent = DR_STYLESHEET')
+// var(--宿主token, <字面量回退>) 是有意的写法：浮条挂在 .dr-root 之外，取不到 --dr-* 变量，
+// 只能写宿主 token 并带一个回退值；回退只在宿主没定义该 token 时生效，不会破坏主题切换。
+// 所以扫描前把 var() 连同回退整体折叠掉，只查「裸露」的颜色字面量。
+function stripVarFallbacks(s) {
+  let out = '', i = 0
+  while (i < s.length) {
+    const j = s.indexOf('var(', i)
+    if (j < 0) { out += s.slice(i); break }
+    out += s.slice(i, j)
+    let depth = 0, k = j + 3
+    for (; k < s.length; k++) {
+      if (s[k] === '(') depth++
+      else if (s[k] === ')' && --depth === 0) break
+    }
+    out += 'var()'
+    i = k + 1
+  }
+  return out
+}
+// 注释不是样式：里面会写「正本见 docs/design-tokens.md #209」这类章节引用，先剥掉再扫。
+const css = stripVarFallbacks(src.slice(cssStart, cssEnd).replace(/\/\*[\s\S]*?\*\//g, ''))
 ok('no hard-coded #hex colours in styles', !/#[0-9a-fA-F]{3,8}\b/.test(css), (css.match(/#[0-9a-fA-F]{3,8}\b/) || [])[0])
-ok('no rgb()/rgba()/hsl() literals in styles', !/\b(rgba?|hsla?)\(/.test(css))
+ok('no bare rgb()/rgba()/hsl() literals in styles', !/\b(rgba?|hsla?)\(/.test(css), (css.match(/\b(rgba?|hsla?)\(/) || [])[0])
 ok('highlight names dr-anchor / dr-anchor-active styled', css.includes('::highlight(dr-anchor)') && css.includes('::highlight(dr-anchor-active)'))
 ok('历史消息 hover 批注图标有独立样式', css.includes('.dr-history-comment:hover') && css.includes('position:fixed'))
 ok('reduced-motion respected', css.includes('prefers-reduced-motion'))

@@ -17,3 +17,6 @@ _smoke-*/
 Thumbs.db
 .idea/
 .vscode/
+
+# python 缓存（ui-harness 会生成）
+__pycache__/

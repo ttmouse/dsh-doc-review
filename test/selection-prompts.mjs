@@ -22,11 +22,14 @@ function grab(name) {
 
 const defStart = src.indexOf('var DEFAULT_PROMPTS = [')
 const defEnd = src.indexOf('\n    ]\n', defStart) + 6
-const names = ['normalizePrompts', 'fillPrompt', 'joinDraft', 'loadPrompts', 'storePrompts', 'pillWidth', 'encodeSelectionReference', 'decodeSelectionReference', 'serializeSelectionReference', 'selectionReference']
+// pillWidth / 菜单顺序的系数是函数外的常量（PILL_TEXT / PILL_ACTIONS …），抽取时要跟函数一起带上。
+const pillStart = src.indexOf('var PILL_ORDER_KEY')
+const pillEnd = src.indexOf('/** Stroke glyphs')
+const names = ['normalizePrompts', 'fillPrompt', 'joinDraft', 'loadPrompts', 'storePrompts', 'pillWidth', 'pillAction', 'normalizePillOrder', 'encodeSelectionReference', 'decodeSelectionReference', 'serializeSelectionReference', 'selectionReference']
 const make = new Function('localStorage',
   "var PROMPTS_KEY = 'dsh-doc-review.prompts'\n" +
   "var SELECTION_REF_SOURCE = 'dsh-doc-review-selection'\n" +
-  src.slice(defStart, defEnd) + '\n' + names.map(grab).join('\n') +
+  src.slice(defStart, defEnd) + '\n' + src.slice(pillStart, pillEnd) + '\n' + names.map(grab).join('\n') +
   '\nreturn {DEFAULT_PROMPTS,' + names.join(',') + '}')
 
 const mem = new Map()
@@ -35,11 +38,12 @@ const H = make(ls)
 
 console.log('[1] defaults')
 const d = H.normalizePrompts(null)
-ok('default has 翻译 + 解读', d.map((p) => p.label).join(',') === '翻译,解读', JSON.stringify(d.map((p) => p.label)))
+const DEF_LABELS = '解读,深挖,挑刺'
+ok('default is 解读 + 深挖 + 挑刺', d.map((p) => p.label).join(',') === DEF_LABELS, JSON.stringify(d.map((p) => p.label)))
 ok('defaults carry {{text}}', d.every((p) => p.template.includes('{{text}}')))
 ok('defaults keep direct-send disabled', d.every((p) => p.send === false))
-ok('defaults are copies (mutating does not leak)', (d[0].label = 'x', H.normalizePrompts(null)[0].label === '翻译'))
-ok('non-array (corrupt) → defaults', H.normalizePrompts({ a: 1 }).length === 2)
+ok('defaults are copies (mutating does not leak)', (d[0].label = 'x', H.normalizePrompts(null)[0].label === '解读'))
+ok('non-array (corrupt) → defaults', H.normalizePrompts({ a: 1 }).length === 3)
 ok('empty array is kept (user deleted all)', H.normalizePrompts([]).length === 0)
 
 console.log('[2] normalize')
@@ -74,22 +78,43 @@ ok('existing draft kept, blank line between', H.joinDraft('我先写的话\n\n',
 ok('annotation block in draft preserved', H.joinDraft('【批注 · 请逐条回应】…【批注结束】', 'P').startsWith('【批注 · 请逐条回应】…【批注结束】\n\nP'))
 
 console.log('[5] persistence')
-ok('nothing stored → defaults', H.loadPrompts().length === 2)
+ok('nothing stored → defaults', H.loadPrompts().length === 3)
 H.storePrompts([{ id: 'x', label: '总结', template: '{{text}}' }, { label: '', template: '' }])
 ok('store cleans then saves', JSON.parse(mem.get('dsh-doc-review.prompts')).length === 1)
 ok('load returns stored list', H.loadPrompts()[0].label === '总结')
 mem.set('dsh-doc-review.prompts', '{not json')
-ok('corrupt storage → defaults, no throw', H.loadPrompts().length === 2)
+ok('corrupt storage → defaults, no throw', H.loadPrompts().length === 3)
 H.storePrompts([])
 ok('empty list survives a round trip', H.loadPrompts().length === 0)
 
 console.log('[6] pill width')
 ok('wider with more prompts', H.pillWidth(['翻译', '解读']) > H.pillWidth([]))
 // Width estimate includes 添加到对话 / 编辑 / 复制 before inline prompts and overflow.
+// 400.5 是无头 Chromium 下「3 个 2 字提示词」的实测宽度（test/ui-harness chat-pill 场景），估宽必须贴住它，
+// 偏大/偏小都会把浮条推到离鼠标不该有的位置（右端夹紧或越界）。
 const est = H.pillWidth(['翻译', '解读', '润色'])
-ok('estimate includes the expanded selection actions', est >= 414 && est <= 438, est)
+ok('estimate matches the measured toolbar width', est >= 398 && est <= 402, est)
 
-console.log('[7] structured conversation reference')
+console.log('[7] 划词菜单顺序')
+const P = (id, label) => ({ id: id, label: label })
+ok('没存过 → 三个动作在前、提示词跟在后面',
+  JSON.stringify(H.normalizePillOrder(null, [P('x', 'X'), P('y', 'Y')])) === JSON.stringify(['add', 'edit', 'copy', 'x', 'y']),
+  JSON.stringify(H.normalizePillOrder(null, [P('x', 'X'), P('y', 'Y')])))
+ok('动作与提示词可以混排',
+  JSON.stringify(H.normalizePillOrder(['y', 'copy', 'add', 'edit', 'x'], [P('x', 'X'), P('y', 'Y')])) === JSON.stringify(['y', 'copy', 'add', 'edit', 'x']))
+ok('认识不了的 token 丢掉（提示词被删了/存坏了）',
+  JSON.stringify(H.normalizePillOrder(['ghost', 'copy', 'add', 'edit'], [])) === JSON.stringify(['copy', 'add', 'edit']))
+ok('动作缺了会补回来，不会凭空少一个按钮',
+  JSON.stringify(H.normalizePillOrder(['copy'], [P('x', 'X')])) === JSON.stringify(['copy', 'add', 'edit', 'x']))
+ok('漏排的提示词补在最后',
+  JSON.stringify(H.normalizePillOrder(['add', 'edit', 'copy'], [P('x', 'X'), P('y', 'Y')])) === JSON.stringify(['add', 'edit', 'copy', 'x', 'y']))
+ok('重复 token 只留第一个',
+  JSON.stringify(H.normalizePillOrder(['copy', 'copy', 'add', 'edit'], [])) === JSON.stringify(['copy', 'add', 'edit']))
+ok('存坏了（非数组）退回默认',
+  JSON.stringify(H.normalizePillOrder({ nope: 1 }, [P('x', 'X')])) === JSON.stringify(['add', 'edit', 'copy', 'x']))
+ok('动作 id 认识（pillAction）', H.pillAction('edit').label === '编辑' && H.pillAction('ghost') === null)
+
+console.log('[7b] structured conversation reference')
 const quote = '这是一段被选中的内容，含有中文与符号 $&'
 const ref = H.selectionReference(quote, 'session-123')
 const decoded = H.decodeSelectionReference(ref.ref)
@@ -106,10 +131,11 @@ console.log('[8] wiring (static)')
 ok('ChatAnnotator inserts through composerShell setDraft', /function applyPrompt\(p\)[\s\S]{0,400}composerShell\(\)[\s\S]{0,1200}shell\.setDraft\(joinDraft/.test(src))
 ok('Add to conversation inserts an atomic reference chip', /function addSelectionToConversation\(\)[\s\S]{0,1000}shell\.insertReference\(ref, span\)/.test(src))
 ok('reference codec is registered with inputTriggers', /registerSource\(\{[\s\S]{0,500}codec:[\s\S]{0,200}serialize: serializeSelectionReference/.test(src))
-ok('Edit opens the existing annotation composer', /title: '编辑这段选中文字的批注[\s\S]{0,160}setOpen\(true\)[\s\S]{0,100}\},\s*pmIcon\('pencil'\), '编辑'/.test(src))
-ok('toolbar renders inline prompts', /inline\.map\(function \(p\)[\s\S]{0,300}applyPrompt\(p\)/.test(src))
+ok('Edit opens the existing annotation composer', /edit: \{ title: '编辑这段选中文字的批注[\s\S]{0,120}setOpen\(true\)/.test(src))
+ok('toolbar renders prompts from the ordered item list', /pillItems\.forEach[\s\S]{0,900}applyPrompt\(p\)/.test(src))
 ok('overflow menu offers 管理提示词', src.includes("'管理提示词…'"))
-ok('manager saves through storePrompts', src.includes('setPrompts(storePrompts(rows))'))
+ok('manager saves prompts and the toolbar order together', /onSave: function \(rows, order\)[\s\S]{0,220}storePrompts\(rows\)[\s\S]{0,120}storePillOrder\(order, clean\)/.test(src))
+ok('toolbar lays out from the stored order', /normalizePillOrder\(pillOrder, prompts\)\.forEach/.test(src))
 ok('prompt manager exposes a per-prompt send checkbox', /className: 'dr-pm-send'[\s\S]{0,300}checked: r\.send === true/.test(src))
 ok('enabled prompt submits only with an empty draft', /p\.send === true && !String\(draft\)\.trim\(\) && typeof shell\.submit === 'function'[\s\S]{0,100}shell\.submit\(\)/.test(src))
 ok('no overflow → last button opens the manager directly (no one-item menu)', /overflow\.length\s*\?[\s\S]{0,400}setMoreOpen[\s\S]{0,200}:\s*h\('button'[\s\S]{0,400}openManager\(\)/.test(src))

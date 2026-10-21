@@ -394,6 +394,28 @@ async function main() {
   const leftEdge = fp.floatPlacement({ left: 2, top: 400, bottom: 420 }, 1200, 800)
   ok('靠左选区横向夹紧（不小于 16）', leftEdge.left === 16, 'left=' + leftEdge.left)
 
+  console.log('\n[16b] 划词浮条跟着鼠标松手点走（右往左框选不能甩到另一头）')
+  const ap = new Function(clientSrc.slice(clientSrc.indexOf('function anchorPlacement('),
+    clientSrc.indexOf('function relTime(')) + '\nreturn {anchorPlacement}')()
+  // 截图里那次右往左框选：选区 x 108..803，鼠标停在左端 108
+  const sel = { left: 108, top: 90, right: 803, bottom: 160 }
+  const rtl = ap.anchorPlacement(sel, 108, 125, 400, 36, 1191, 660)
+  ok('右往左：浮条盖住鼠标落点', rtl.left <= 108 && rtl.left + 400 >= 108, JSON.stringify(rtl))
+  ok('右往左：浮条在落点上方，不压文字', rtl.top + 36 <= 125, JSON.stringify(rtl))
+  ok('贴左边：被视口夹到 8px', rtl.left === 8, JSON.stringify(rtl))
+  // 不在边上时，浮条中线正对落点
+  const centred = ap.anchorPlacement({ left: 400, top: 90, right: 900, bottom: 160 }, 650, 125, 400, 36, 1191, 660)
+  ok('不贴边：水平居中于落点', Math.abs((centred.left + 200) - 650) <= 1, JSON.stringify(centred))
+  // 左往右框选：鼠标停在右端
+  const ltr = ap.anchorPlacement(sel, 803, 125, 400, 36, 1191, 660)
+  ok('左往右：浮条盖住鼠标落点', ltr.left <= 803 && ltr.left + 400 >= 803, JSON.stringify(ltr))
+  // 键盘选段没有锚点 → 退回选区中心
+  const kb = ap.anchorPlacement(sel, null, null, 400, 36, 1191, 660)
+  ok('键盘选段：居中于选区', Math.abs((kb.left + 200) - (sel.left + sel.right) / 2) <= 1, JSON.stringify(kb))
+  // 贴边与顶部都要夹在视口内
+  const edge = ap.anchorPlacement(sel, 1180, 12, 400, 36, 1191, 660)
+  ok('贴右下角：不越出视口', edge.left + 400 <= 1191 && edge.top >= 8, JSON.stringify(edge))
+
   console.log('\n[17] 会话批注（在对话消息上划词写意见）')
   const snSid = 'smoke_session_0001'
   res = makeRes()
